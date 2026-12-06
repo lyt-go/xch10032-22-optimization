@@ -11,14 +11,18 @@
 .
 ├── frontend/                 Vue 3 + Vite + TypeScript 前端
 │   ├── src/views/WorkbenchView.vue|tsx  全部模块共享工作台
+│   ├── src/views/DrillSettlementView.vue 演练支出执行回执（失败恢复）
 │   ├── src/data/modules.ts              18个业务模块配置
 │   ├── src/api/              统一请求封装
 │   └── vite.config.ts        dev server 配置（open: false）
 ├── backend/                  FastAPI（Python） 后端
 │   ├── app/routers/resource.py  通用查询/导出/登记/动作接口
+│   ├── app/routers/drill_settlement.py 演练支出执行回执专属接口
 │   ├── app/services/<key>.py    每个模块独立领域逻辑
+│   ├── app/services/drill_settlement.py 演练支出幂等/冲突/恢复逻辑
 │   ├── app/services/base.py     共享服务骨架
-│   └── app/store.py          内存数据仓库与示例数据
+│   ├── app/store.py          内存数据仓库、跨模块事务与示例数据
+│   └── scripts/drill_recovery_demo.py 失败恢复端到端演练脚本
 ├── .gitignore
 └── docker-compose.yml
 ```
@@ -75,3 +79,38 @@ npm run dev
 - 各模块的校验和状态流转位于对应的服务文件中。
 - 列表接口统一返回 `{ items, total, page, size }`，动作接口统一返回 `{ ok, message }`。
 - 状态流转只允许在 `app/services` 里改，路由层不做业务判断。
+
+## 演练支出执行回执（失败恢复）
+
+针对「一场演练实耗 7 套器材、3 套实际退回、支出响应丢失、审计与退回两个窗口冲突」
+的场景，提供独立的演练支出执行台账（内部模块 `drill_settlement`，不占用 18 个业务
+模块、不出现在通用资源路由与运营概览计数中）。
+
+前端入口为侧边栏「演练支出回执」，后端接口前缀 `/api/drill-settlement`，恢复链路：
+
+1. **交付回执**：演练完成时交付领、用、退回执，建立执行台账，记录实耗/实退/留存套数
+   与 7 套原结算金额（原金额全程保留，不被退回或重放改写，可随时重新打开核对）。
+2. **支出提交（幂等）**：提交 7 套支出时即使客户端响应被撤销，服务端照常落账；
+   幂等键绑定演练本身，响应丢失后的任意重放只返回首次付款回执，**7 套只核销一次**。
+3. **退回登记（逐套去重）**：3 套实退凭据按「原领用单 + 实退凭据号」逐套登记，
+   每张凭据只登记一次；清单外凭据被拒绝接续。
+4. **审计门禁（防窗口冲突）**：仍有实退凭据未经预算确认时，另一经办人的审计确认
+   会被拦截并记录拦截原因，避免在退回未齐时错误结案。
+5. **恢复对账**：刷新后 `reconciliation` 区分三类项目——①已经付款的支出、
+   ②已结的耗材（实际耗用 = 实耗 − 退回）、③仍未登记的退回（缺件接续清单）。
+6. **结案回写**：审计通过后结案，预算台账回写本次队伍「已付 7 套 / 退回未结 3 套」
+   各自数量。
+
+所有写操作在单个 SQLite `BEGIN IMMEDIATE` 事务内跨「演练 + 预算 + 执行台账」三模块
+一致提交（`app/store.py` 的事务 snapshot），并发窗口由事务串行化叠加状态门禁双重防护，
+失败时整体回滚。
+
+### 端到端演练脚本（供演练班复核）
+
+```bash
+cd backend
+.venv/bin/python scripts/drill_recovery_demo.py
+```
+
+脚本使用独立临时库，逐步复现响应丢失、幂等重放、审计拦截、缺件接续到结案回写的
+完整过程，并逐项断言「7 套已结与 3 套实退只登记一次」，输出 `37/37 项通过` 结论。
